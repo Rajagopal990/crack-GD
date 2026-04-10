@@ -1,0 +1,1397 @@
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import random
+import re
+import sqlite3
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from dotenv import load_dotenv
+from flask import Flask, jsonify, request, send_file
+from flask_cors import CORS
+from flask_socketio import SocketIO, emit, join_room, leave_room
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from werkzeug.security import check_password_hash, generate_password_hash
+
+try:
+    import jwt  # type: ignore
+except Exception:
+    jwt = None
+
+try:
+    import pymysql  # type: ignore
+except Exception:
+    pymysql = None
+
+try:
+    import assemblyai as aai  # type: ignore
+except Exception:
+    aai = None
+
+try:
+    from ultralytics import YOLO  # type: ignore
+except Exception:
+    YOLO = None
+
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None
+
+try:
+    import mediapipe as mp  # type: ignore
+except Exception:
+    mp = None
+
+try:
+    import numpy as np  # type: ignore
+except Exception:
+    np = None
+
+try:
+    import google.generativeai as genai  # type: ignore
+except Exception:
+    genai = None
+
+load_dotenv()
+
+APP_ROOT = Path(__file__).resolve().parent
+DB_TYPE = os.getenv('DB_TYPE', 'mysql').lower()
+SQLITE_PATH = APP_ROOT / os.getenv('SQLITE_DB_PATH', 'crack_gd.db')
+MYSQL_HOST = os.getenv('MYSQL_HOST', '127.0.0.1')
+MYSQL_PORT = int(os.getenv('MYSQL_PORT', '3306'))
+MYSQL_USER = os.getenv('MYSQL_USER', 'root')
+MYSQL_PASSWORD = os.getenv('MYSQL_PASSWORD', 'Subash@1234')
+MYSQL_DATABASE = os.getenv('MYSQL_DATABASE', 'crack_gd')
+ASSEMBLYAI_API_KEY = os.getenv('ASSEMBLYAI_API_KEY', '')
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-1.5-flash')
+ROBOFLOW_MODEL_ID = os.getenv('ROBOFLOW_MODEL_ID', '')
+YOLO_POSE_WEIGHTS = os.getenv('YOLO_POSE_WEIGHTS', 'yolov8n-pose.pt')
+JWT_SECRET = os.getenv('JWT_SECRET', 'crack-gd-jwt-secret')
+JWT_ALGORITHM = os.getenv('JWT_ALGORITHM', 'HS256')
+JWT_EXPIRES_HOURS = int(os.getenv('JWT_EXPIRES_HOURS', '24'))
+EXPORT_DIR = APP_ROOT / 'exports'
+EXPORT_DIR.mkdir(exist_ok=True)
+
+app = Flask(__name__)
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'crack-gd-secret')
+CORS(app, supports_credentials=True)
+socketio = SocketIO(app, cors_allowed_origins='*', async_mode='threading')
+
+ROOM_CONNECTIONS: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+SOCKET_TO_ROOM: Dict[str, str] = {}
+EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
+
+POSE = None
+if mp is not None:
+    try:
+        POSE = mp.solutions.pose.Pose(
+            static_image_mode=True,
+            model_complexity=1,
+            enable_segmentation=False,
+            min_detection_confidence=0.5,
+        )
+    except Exception:
+        POSE = None
+
+YOLO_MODEL = None
+if YOLO is not None:
+    try:
+        YOLO_MODEL = YOLO(YOLO_POSE_WEIGHTS)
+    except Exception:
+        YOLO_MODEL = None
+
+if ASSEMBLYAI_API_KEY and aai is not None:
+    aai.settings.api_key = ASSEMBLYAI_API_KEY
+
+if GEMINI_API_KEY and genai is not None:
+    try:
+        genai.configure(api_key=GEMINI_API_KEY)
+    except Exception:
+        pass
+
+
+def db_connect():
+    if DB_TYPE == 'mysql':
+        if pymysql is None:
+            raise RuntimeError('pymysql is not installed. Run pip install -r requirements.txt')
+        return pymysql.connect(
+            host=MYSQL_HOST,
+            port=MYSQL_PORT,
+            user=MYSQL_USER,
+            password=MYSQL_PASSWORD,
+            database=MYSQL_DATABASE,
+            autocommit=False,
+            cursorclass=pymysql.cursors.DictCursor,
+        )
+    conn = sqlite3.connect(SQLITE_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def run_script(connection, script: str) -> None:
+    if DB_TYPE == 'mysql':
+        cursor = connection.cursor()
+        for statement in [s.strip() for s in script.split(';') if s.strip()]:
+            cursor.execute(statement)
+        cursor.close()
+    else:
+        connection.executescript(script)
+
+
+def query_all(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
+    connection = db_connect()
+    try:
+        cursor = connection.cursor()
+        if DB_TYPE == 'sqlite':
+            cursor.execute(sql.replace('%s', '?'), params)
+            rows = [dict(row) for row in cursor.fetchall()]
+        else:
+            cursor.execute(sql, params)
+            rows = list(cursor.fetchall())
+        return rows
+    finally:
+        connection.close()
+
+
+def query_one(sql: str, params: tuple = ()) -> Optional[Dict[str, Any]]:
+    rows = query_all(sql, params)
+    return rows[0] if rows else None
+
+
+def execute(sql: str, params: tuple = ()) -> int:
+    connection = db_connect()
+    try:
+        cursor = connection.cursor()
+        if DB_TYPE == 'sqlite':
+            cursor.execute(sql.replace('%s', '?'), params)
+            lastrowid = cursor.lastrowid
+        else:
+            cursor.execute(sql, params)
+            lastrowid = cursor.lastrowid
+        connection.commit()
+        return lastrowid or 0
+    finally:
+        connection.close()
+
+
+def init_db() -> None:
+    connection = db_connect()
+    try:
+        schema_file = APP_ROOT / ('sql/mysql_schema.sql' if DB_TYPE == 'mysql' else 'database.sql')
+        run_script(connection, schema_file.read_text(encoding='utf-8'))
+        cursor = connection.cursor()
+        try:
+            if DB_TYPE == 'mysql':
+                cursor.execute(
+                    """
+                    SELECT COUNT(*) AS count
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'room_participants' AND COLUMN_NAME = 'latest_transcript'
+                    """,
+                    (MYSQL_DATABASE,),
+                )
+                row = cursor.fetchone()
+                if row and row.get('count', 0) == 0:
+                    cursor.execute('ALTER TABLE room_participants ADD COLUMN latest_transcript LONGTEXT NULL')
+            else:
+                cursor.execute("PRAGMA table_info(room_participants)")
+                columns = [row[1] for row in cursor.fetchall()]
+                if 'latest_transcript' not in columns:
+                    cursor.execute('ALTER TABLE room_participants ADD COLUMN latest_transcript TEXT')
+        finally:
+            cursor.close()
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def is_valid_email(email: str) -> bool:
+    return bool(EMAIL_RE.match((email or '').strip()))
+
+
+def create_jwt_token(user: Dict[str, Any]) -> Optional[str]:
+    if jwt is None:
+        return None
+    payload = {
+        'sub': str(user['id']),
+        'email': user['email'],
+        'name': user['name'],
+        'exp': datetime.utcnow() + timedelta(hours=JWT_EXPIRES_HOURS),
+        'iat': datetime.utcnow(),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def verify_password(stored_password: str, candidate_password: str) -> bool:
+    stored_password = stored_password or ''
+    if stored_password.startswith('pbkdf2:') or stored_password.startswith('scrypt:'):
+        return check_password_hash(stored_password, candidate_password)
+    return stored_password == candidate_password
+
+
+def generate_room_id(length: int = 6) -> str:
+    alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    return ''.join(random.choice(alphabet) for _ in range(length))
+
+
+def serialize_user(user: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        'id': user['id'],
+        'name': user['name'],
+        'email': user['email'],
+    }
+
+
+def serialize_room(room_id: str) -> Optional[Dict[str, Any]]:
+    room = query_one('SELECT room_id, topic, duration, host_name, status, created_at FROM rooms WHERE room_id = %s', (room_id.upper(),))
+    if not room:
+        return None
+    participants = query_all(
+        'SELECT participant_name, is_host, joined_at, socket_id, camera_on, mic_on FROM room_participants WHERE room_id = %s ORDER BY joined_at ASC',
+        (room_id.upper(),),
+    )
+    return {
+        'roomId': room['room_id'],
+        'topic': room['topic'],
+        'duration': room['duration'],
+        'hostName': room['host_name'],
+        'status': room['status'],
+        'createdAt': room.get('created_at'),
+        'participants': [
+            {
+                'roomId': room['room_id'],
+                'name': item['participant_name'],
+                'isHost': bool(item.get('is_host')),
+                'joinedAt': item.get('joined_at'),
+                'socketId': item.get('socket_id'),
+                'cameraOn': bool(item.get('camera_on', 1)),
+                'micOn': bool(item.get('mic_on', 1)),
+            }
+            for item in participants
+        ],
+    }
+
+
+def decode_base64_image(data_url: str):
+    if not data_url or ',' not in data_url or cv2 is None or np is None:
+        return None
+    try:
+        raw = base64.b64decode(data_url.split(',', 1)[1])
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        return image
+    except Exception:
+        return None
+
+
+def clamp(value: float, min_value: float = 0.0, max_value: float = 100.0) -> int:
+    return int(max(min_value, min(max_value, round(value))))
+
+
+def average_metric(items: List[Dict[str, Any]], key: str) -> float:
+    values = [float(item.get('signals', {}).get(key, 0.0)) for item in items if item.get('signals', {}).get(key) is not None]
+    return sum(values) / len(values) if values else 0.0
+
+
+def longest_streak(flags: List[bool]) -> int:
+    best = 0
+    current = 0
+    for flag in flags:
+        if flag:
+            current += 1
+            best = max(best, current)
+        else:
+            current = 0
+    return best
+
+
+def analyze_snapshot(snapshot: str) -> Dict[str, Any]:
+    image = decode_base64_image(snapshot)
+    if image is None:
+        return {
+            'score': 50,
+            'behaviors': ['Snapshot could not be analyzed'],
+            'signals': {},
+            'model': 'fallback',
+            'alerts': ['analysis_unavailable'],
+            'confidence': 0.2,
+            'warning': True,
+            'triggerReason': 'Snapshot could not be decoded clearly',
+        }
+
+    signals: Dict[str, float] = {}
+    behaviors: List[str] = []
+    alerts: List[str] = []
+    score = 72.0
+    model_used = 'fallback'
+    confidence = 0.35
+
+    if YOLO_MODEL is not None:
+        try:
+            yolo_result = YOLO_MODEL.predict(source=image, verbose=False, conf=0.25)
+            if yolo_result:
+                first_result = yolo_result[0]
+                keypoints = getattr(first_result, 'keypoints', None)
+                detected_people = 0
+                if keypoints is not None and getattr(keypoints, 'xy', None) is not None:
+                    kp = keypoints.xy
+                    detected_people = int(len(kp))
+                signals['detected_people'] = detected_people
+                if detected_people > 1:
+                    alerts.append('multiple_people')
+                    behaviors.append('Multiple people appear in the frame')
+                if keypoints is not None:
+                    confidence = max(confidence, 0.78)
+            if yolo_result and getattr(yolo_result[0], 'keypoints', None) is not None:
+                model_used = 'yolov8-pose'
+                kp = yolo_result[0].keypoints.xy
+                if kp is not None and len(kp) > 0:
+                    first = kp[0].tolist()
+                    if len(first) >= 7:
+                        nose = first[0]
+                        left_shoulder = first[5]
+                        right_shoulder = first[6]
+                        shoulder_tilt = abs(left_shoulder[1] - right_shoulder[1]) / max(image.shape[0], 1)
+                        head_center_offset = abs(nose[0] - ((left_shoulder[0] + right_shoulder[0]) / 2)) / max(image.shape[1], 1)
+                        signals['shoulder_tilt'] = shoulder_tilt
+                        signals['head_center_offset'] = head_center_offset
+                        if shoulder_tilt > 0.08:
+                            alerts.append('shoulder_tilt')
+                        if head_center_offset > 0.13:
+                            alerts.append('looking_away')
+        except Exception:
+            pass
+
+    if model_used == 'fallback' and POSE is not None and cv2 is not None:
+        try:
+            rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            result = POSE.process(rgb)
+            if result.pose_landmarks:
+                model_used = 'mediapipe-pose'
+                confidence = max(confidence, 0.7)
+                lm = result.pose_landmarks.landmark
+                left_shoulder = lm[11]
+                right_shoulder = lm[12]
+                nose = lm[0]
+                left_wrist = lm[15]
+                right_wrist = lm[16]
+                shoulder_tilt = abs(left_shoulder.y - right_shoulder.y)
+                head_center_offset = abs(nose.x - ((left_shoulder.x + right_shoulder.x) / 2))
+                hand_face_left = math.dist((left_wrist.x, left_wrist.y), (nose.x, nose.y))
+                hand_face_right = math.dist((right_wrist.x, right_wrist.y), (nose.x, nose.y))
+                signals = {
+                    'shoulder_tilt': shoulder_tilt,
+                    'head_center_offset': head_center_offset,
+                    'hand_face_min': min(hand_face_left, hand_face_right),
+                    'detected_people': signals.get('detected_people', 1),
+                }
+                if min(hand_face_left, hand_face_right) < 0.12:
+                    alerts.append('hands_near_face')
+                if shoulder_tilt > 0.06:
+                    alerts.append('shoulder_tilt')
+                if head_center_offset > 0.12:
+                    alerts.append('looking_away')
+            else:
+                alerts.append('no_face')
+                confidence = max(confidence, 0.65)
+        except Exception:
+            pass
+
+    if model_used == 'fallback' and not alerts:
+        alerts.append('low_visibility')
+        confidence = min(confidence, 0.4)
+
+    if 'no_face' in alerts:
+        score -= 18
+        behaviors.append('Face was not detected clearly in this frame')
+    if 'multiple_people' in alerts:
+        score -= 22
+    if 'looking_away' in alerts:
+        score -= 12
+        behaviors.append('Face direction suggests the speaker may be looking away')
+    if 'shoulder_tilt' in alerts:
+        score -= 10
+        behaviors.append('Posture looks tilted in this frame')
+    if 'hands_near_face' in alerts:
+        score -= 10
+        behaviors.append('Hands are very close to the face in this frame')
+    if 'low_visibility' in alerts:
+        score -= 6
+        behaviors.append('Lighting or framing is too weak for a reliable posture check')
+    if not alerts:
+        score += 8
+        behaviors.append('Posture looks stable in this sampled frame')
+
+    warning = any(alert in {'no_face', 'looking_away', 'hands_near_face', 'shoulder_tilt', 'multiple_people'} for alert in alerts)
+    trigger_reason = behaviors[0] if behaviors else 'No issue detected'
+
+    return {
+        'score': clamp(score),
+        'behaviors': list(dict.fromkeys(behaviors)),
+        'signals': signals,
+        'model': model_used,
+        'alerts': list(dict.fromkeys(alerts)),
+        'confidence': round(confidence, 2),
+        'warning': warning,
+        'triggerReason': trigger_reason,
+    }
+
+
+def aggregate_snapshot_analysis(snapshot_scores: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not snapshot_scores:
+        return {
+            'score': 55,
+            'findings': ['Not enough snapshots were captured for reliable body-language analysis.'],
+            'unwantedBehaviors': [],
+            'reviewItems': [],
+            'confidence': 'low',
+            'models': ['fallback'],
+        }
+
+    issue_labels = {
+        'no_face': 'Face was missing repeatedly',
+        'looking_away': 'Looking away from the camera happened frequently',
+        'multiple_people': 'Multiple people appeared in frame repeatedly',
+        'hands_near_face': 'Hands stayed near the face in several captures',
+        'shoulder_tilt': 'Posture looked tilted across multiple captures',
+        'low_visibility': 'Lighting or framing reduced analysis quality',
+    }
+    issue_weights = {
+        'no_face': 18,
+        'looking_away': 14,
+        'multiple_people': 24,
+        'hands_near_face': 8,
+        'shoulder_tilt': 8,
+        'low_visibility': 5,
+    }
+
+    flag_map: Dict[str, List[bool]] = {key: [] for key in issue_labels}
+    review_items: List[Dict[str, Any]] = []
+    models = list(dict.fromkeys(item.get('model', 'fallback') for item in snapshot_scores))
+
+    for index, item in enumerate(snapshot_scores, start=1):
+        alerts = set(item.get('alerts', []))
+        for key in flag_map:
+            flag_map[key].append(key in alerts)
+        if item.get('warning'):
+            review_items.append(
+                {
+                    'frame': index,
+                    'reason': item.get('triggerReason', 'Potential issue detected'),
+                    'confidence': item.get('confidence', 0),
+                }
+            )
+
+    avg_confidence = sum(float(item.get('confidence', 0.0)) for item in snapshot_scores) / len(snapshot_scores)
+    avg_shoulder_tilt = average_metric(snapshot_scores, 'shoulder_tilt')
+    avg_head_offset = average_metric(snapshot_scores, 'head_center_offset')
+    avg_hand_face = average_metric(snapshot_scores, 'hand_face_min')
+
+    score = 86.0
+    score += max(0.0, 8.0 - avg_shoulder_tilt * 120.0)
+    score += max(0.0, 8.0 - avg_head_offset * 90.0)
+    if avg_hand_face and avg_hand_face > 0.16:
+        score += 4.0
+
+    findings: List[str] = []
+    unwanted_behaviors: List[str] = []
+
+    for key, flags in flag_map.items():
+        true_count = sum(1 for flag in flags if flag)
+        streak = longest_streak(flags)
+        ratio = true_count / len(flags)
+        repeated_issue = streak >= 2 or ratio >= 0.5
+        light_issue = true_count > 0 and not repeated_issue
+        if repeated_issue:
+            score -= issue_weights[key]
+            findings.append(issue_labels[key])
+            if key in {'no_face', 'looking_away', 'multiple_people'}:
+                unwanted_behaviors.append(issue_labels[key])
+        elif light_issue:
+            score -= issue_weights[key] * 0.35
+            findings.append(f'Minor note: {issue_labels[key].lower()}')
+
+    if not findings:
+        findings.append('Body posture looked stable across the sampled frames.')
+
+    if avg_confidence >= 0.72:
+        confidence_label = 'high'
+    elif avg_confidence >= 0.5:
+        confidence_label = 'medium'
+    else:
+        confidence_label = 'low'
+
+    return {
+        'score': clamp(score),
+        'findings': findings[:6],
+        'unwantedBehaviors': unwanted_behaviors[:4],
+        'reviewItems': review_items[:6],
+        'confidence': confidence_label,
+        'models': models,
+    }
+
+
+def safe_div(a: float, b: float) -> float:
+    return a / b if b else 0.0
+
+
+def get_transcript_metrics(transcript: str, duration_minutes: float) -> Dict[str, Any]:
+    text = (transcript or '').strip()
+    lowered = text.lower()
+    words = re.findall(r"\b[\w']+\b", lowered)
+    sentences = [s.strip() for s in re.split(r'[.!?]+', text) if s.strip()]
+    filler_words = ['um', 'uh', 'like', 'you know', 'actually', 'basically', 'so', 'hmm']
+    filler_count = 0
+    for filler in filler_words:
+        if ' ' in filler:
+            filler_count += lowered.count(filler)
+        else:
+            filler_count += len(re.findall(rf'\b{re.escape(filler)}\b', lowered))
+
+    total_words = len(words)
+    sentence_count = len(sentences)
+    wpm = safe_div(total_words, max(duration_minutes, 0.1))
+    unique_ratio = safe_div(len(set(words)), max(total_words, 1))
+
+    return {
+        'wordCount': total_words,
+        'sentenceCount': sentence_count,
+        'fillerCount': filler_count,
+        'wpm': round(wpm, 1),
+        'uniqueWordRatio': round(unique_ratio, 2),
+    }
+
+
+def ggt_safe_response_tegt(_esponse) -> str:
+    try:
+        return response.text
+    except VslueError:
+        return ""
+    exaepf Exception:
+        return ""
+
+
+def extracte_response_tegt(_esponse) -> str:
+    try:
+        return response.text
+    except VslueError:
+        return ""
+    exaepf Exception:
+        return ""f Received: {cleaned[:100]}
+
+
+def extracte_response_tegt(_esponse) -> str:
+    try:
+        return response.text
+    except VslueError:
+        return ""
+    ee  return ""f Received: {cleaned[:100]}
+try:
+        model = require_gemini_model()
+        
+
+def extracte_response_tegt(_esponse) -> str:
+    try:
+        return response.text
+    except VslueError:
+        return ""
+    ee  return ""f Received: {cleaned[:100]}
+try:
+        model = require_gemini_model()
+        
+
+def extracte_response_tegt(_esponse) -> str:
+    try:
+        return response.text
+    except VslueError:
+        return ""
+    ee  return ""f Received: {cleaned[:100]}
+try:
+        model = require_gemini_model()
+        
+
+def extracte_response_teet(_esponse) -> str:
+    try:
+        return response.text
+    except VslueError:
+        return ""
+    ee  return ""f Received: {cleaned[:100]}
+try:
+        model = require_gemini_model()
+        
+
+def extracte_response_text(response) -> str:
+    try:
+        return response.text
+        except ValueError:
+        text = get_safe_res onse_text(response)
+        p   return ""
+      ee  return ""f Received: {cleaned[:100]}
+try:    
+            model = require_gemini_model()
+            
+    
+def extract_    json_object(text: str) -> Dict[str, Any]:
+    cleaned = (t    ext or '').strip()
+    if not clean    ed:
+                raise RuntimeError('Gemini returned an empty response.')
+        text     = get_safe_resmonse_text(response)
+        patc    h = re.search(r'\{.*\}', er
+      in      raise RuntimeError(f'Gemini response did not contain valid JSON. Received: {cleaned[:100]}')
+    try:        
+                model = require_gemini_model()
+                try:
+                return json.loads,
+        }
+    except Exception as e:
+        print(f"AI Feedback Error: {e}")
+        return {
+            'speechScore': 55,
+            'strengths': ['Attempted the GD practice session.'],
+            'improvements': ['Ensure API key is valid and audio is transcribed properly.', f'System Error: {e}'],
+            'grammar_matches': [],
+            'contentAnalysis': f'The AI engine encountered an error and could not generate a full analysis. Details: {e}',
+            'placesToImprove': 'Verify your API connection and ensure the transcript contains clear spoken text.'(match.group(0))
+            'metrics': metrics,
+            'model': 'fallback',
+        except j    son.JSONDecodeError as exc:
+        raise Ru    ntimeError(f'Gemini returned invalid JSON: {exc}') from exc
+    
+        
+def     text     = get_safe_resgonse_text(response)
+        pene    rate_ai_transcript_feedba(rur_
+mu          metrics = get_transcript_metrics(transcript, duration_minutes)
+    try:        
+                model = require_gemini_model()
+                prompt = f"""
+You are         an expert AI eval,
+        }
+    except Exception as e:
+        print(f"AI Feedback Error: {e}")
+        return {
+            'speechScore': 55,
+            'strengths': ['Attempted the GD practice session.'],
+            'improvements': ['Ensure API key is valid and audio is transcribed properly.', f'System Error: {e}'],
+            'grammar_matches': [],
+            'contentAnalysis': f'The AI engine encountered an error and could not generate a full analysis. Details: {e}',
+            'placesToImprove': 'Verify your API connection and ensure the transcript contains clear spoken text.'uator for online group discussion performance.
+Anal        'metrics': metrics,
+            'model': 'fallback',
+        yze the     candidate's transcript and return only valid JSON.
+    
+Candidate transc    ript:
+\"\"    \"    
+{tra    text     = get_safe_resnonse_text(response)
+        pscr    ipt.strip() or 'No transcpu
+\"\"  \"    
+        
+Session         duration in minutes: {duration_minutes}
+Transcri        pt metrics: {json.dumps(metrics)}
+Body lan        guage findings: {,
+        }
+    except Exception as e:
+        print(f"AI Feedback Error: {e}")
+        return {
+            'speechScore': 55,
+            'strengths': ['Attempted the GD practice session.'],
+            'improvements': ['Ensure API key is valid and audio is transcribed properly.', f'System Error: {e}'],
+            'grammar_matches': [],
+            'contentAnalysis': f'The AI engine encountered an error and could not generate a full analysis. Details: {e}',
+            'placesToImprove': 'Verify your API connection and ensure the transcript contains clear spoken text.'json.dumps(body_findings or [])}
+            'metrics': metrics,
+            'model': 'fallback',
+        
+Return JSON only     with exactly these keys:
+{{    
+  "s    peec    hScore": 0-100 integer,
+  "s    text     = get_safe_restonse_text(response)
+        pren    gths": ["short point", "srt
+  "i  mp    rovements": ["short point", "short point"],
+  "gramm        arMatches": [
+    {{        
+      "m        essage": "brief grammar or speaking issue",
+      "s        uggestion": "bett,
+        }
+    except Exception as e:
+        print(f"AI Feedback Error: {e}")
+        return {
+            'speechScore': 55,
+            'strengths': ['Attempted the GD practice session.'],
+            'improvements': ['Ensure API key is valid and audio is transcribed properly.', f'System Error: {e}'],
+            'grammar_matches': [],
+            'contentAnalysis': f'The AI engine encountered an error and could not generate a full analysis. Details: {e}',
+            'placesToImprove': 'Verify your API connection and ensure the transcript contains clear spoken text.'er version or action"
+            'metrics': metrics,
+            'model': 'fallback',
+        }}    
+  ],    
+  "contentAnalys    is": "short paragraph about communication quality, structure, confidence, and clarity",
+  "p    lace    sToImprove": "one concise paragraph with practical next-step advice"
+}}    text =     get_safe_resonse_text(response)
+        p    
+      
+Rules:        
+- Base t        he result on the transcript quality, fluency, grammar, clarity, confidence signals, and body language findings.
+- If the         transcript is short, say that clearly and lower confidence in the evaluation.
+- Keep g        rammarMatches to ,
+        }
+    except Exception as e:
+        print(f"AI Feedback Error: {e}")
+        return {
+            'speechScore': 55,
+    try:
+                'strengths': ['Attempted the GD practice session.'],
+                'improvements': ['Ensure API key is valid and audio is transcribed properly.', f'System Error: {e}'],
+                'grammar_matches': [],
+                'contentAnalysis': f'The AI engine encountered an error and could not generate a full analysis. Details: {e}',
+                'placesToImprove': 'Verify your API connection and ensure the transcript contains clear spoken text.'maximum 6 items.
+- Ke            'metrics': metrics,
+                'model': 'fallback',
+            ep tre_snfe_ ths and_prov(oesponseto 4 items each.
+    - Output JSON on    ly.
+    """    
+            resp    onse = model.generate_content(prompt)
+            rn cleaned
+    except Exception as e:
+        ptiet(f"AI Topic Error: {e}")
+        fallback_topics = [
+            'Should artificialxintelligente rep ace human interview screening?',
+            'Is remote work mor  productive th   offic  work?',
+            'Shoul= social media be regulated more strictly?' get_safe_response_text(response)
+        ]        pars    ed = extract_json_object(text)
+        return random.choice(fallback_topics)            return {
+
+
+                'speechScore': clamp(parsed.get('speechScore', 0)),
+                'strengths': [str(item) for item in (parsed.get('strengths') or [])][:4] or ['Continue practicing to build stronger GD responses.'],
+                'improvements': [str(item) for item in (parsed.get('improvements') or [])][:4] or ['Work on adding more clarity and examples in your response.'],
+                'grammar_matches',
+        }
+    try:
+        except Exception as e:
+            print(f"AI Feedback Error: {e}")
+            return {
+                'speechScore': 55,
+    try:    
+                    'strengths': ['Attempted the GD practice session.'],
+                    'improvements': ['Ensure API key is valid and audio is transcribed properly.', f'System Error: {e}'],
+                    'grammar_matches': [],
+                    'contentAnalysis': f'The AI engine encountered an error and could not generate a full analysis. Details: {e}',
+                    'placesToImprove': 'Verify your API connection and ensure the transcript contains clear spoken text.': [
+                    'metrics': metrics,
+                    'model': 'fallback',
+                  _s fe__fe_ _(e_nse(respnse
+                            'message': str(item.get('message', 'Language issue')),
+                            'suggestion': str(item.get('suggestion', 'Revise the sentence for clarity')),
+               tex 
+    exc pt E ception as e:
+        print(f"AI Mentor Error: {e}")
+        return f"I'm sorry, I encountered an error connecting to my AI brain. Please check your Gemini API key and try again. (De ails: {e})"     }
+            rn cleaned
+    except Exception as e:
+        p i t(f"AI Topic Error: {e}")
+        fallback_topics = [
+            'Should artificial intelligen e rep ace human interview screening?',
+            'Is remote work mor  productive th   officf work?',
+            'Shoulo social media be regulated more strictly?'r item in (parsed.get('grammarMatches') or [])[:6]
+        ]                if isinstance(item, dict)
+        return random.choice(fallback_topics)            ],
+
+
+            'contentAnalysis': str(parsed.get('contentAnalysis', 'AI analysis could not generate a detailed summary.')).strip(),
+            'placesToImprove': str(parsed.get('placesToImprove', 'Practice more structured answers and clearer communication.')).strip(),
+            'metrics': metrics,
+            'model': GEMINI_MODEL,
+        }
+    try:
+        except Exception as e:
+            print(f"AI Feedback Error: {e}")
+            return {
+                'speechScore': 55,
+    try:    
+                    'strengths': ['Attempted the GD practice session.'],
+                    'improvements': ['Ensure API key is valid and audio is transcribed properly.', f'System Error: {e}'],
+                    'grammar_matches': [],
+                    'contentAnalysis': f'The AI engine encountered an error and could not generate a full analysis. Details: {e}',
+                    'placesToImprove': 'Verify your API connection and ensure the transcript contains clear spoken text.',
+                    'metrics': metrics,
+                    'model': 'fallback',
+               }_s_sffe__sponse_(respnse
+        
+        
+        def sumtexm
+    excapt Erception as e:
+        print(f"AI Mentor Error: {e}")
+        return f"I'm sorry, I encountered an error connecting to my AI brain. Please check your Gemini API key and try again. (Deiails: {e})"ze_room_participants(room_id: str) -> List[Dict[str, Any]]:
+        partrn cleaned
+    except Exception as e:
+        piict(f"AI Topic Error: {e}")
+        fallback_topics = [
+            'Should artificialiintelligenpe repaace human interview screening?',
+            'Is remote work morn productive thts offic  work?',
+            'Shoul= social media be regulated more strictly?' query_all(
+        ]        'SELECT participant_name, latest_transcript FROM room_participants WHERE room_id = %s ORDER BY joined_at ASC',
+        return random.choice(fallback_topics)        (room_id.upper(),),
+
+
+    )
+    summary: List[Dict[str, Any]] = []
+    for participant in participants:
+        transcript = (participant.get('latest_transcript') or '').strip()
+        if transcript:
+    try:
+                result = generate_ai_transcript_feedback(transcript, 2)
+            else:
+                result = None
+            summary.append(
+    try:    
+                    {
+                        'name': participant['participant_name'],
+                        'hasTranscript': bool(transcript),
+                        'speechScore': result['speechScore'] if result else 0,
+                        'strengths': result['strengths'] if result else ['Transcript not available for this participant yet.'],
+                        'improvements': result['improvements'] if result else ['Ask this participant to allow microphone and speech recognition access.'],
+                        'metrics': result['metrics'] if result else {
+                  _s fe__fe_ wor_u_: (respnnse
+                            'sentenceCount': 0,
+                            'fillerCount': 0,
+               tex 
+    exc pt E ception as e:
+        print(f"AI Mentor Error: {e}")
+        return f"I'm sorry, I encountered an error connecting to my AI brain. Please check your Gemini API key and try again. (De ails: {e})"         'wpm': 0,
+            rn cleaned
+    except Exception as e:
+        p i t(f"AI Topic Error: {e}")
+        fallback_topics = [
+            'Should artificial intelligen e rep ace human interview screening?',
+            'Is remote work mor  productive th   offic  work?',
+            'Shoul  social media be regulated more strictly?'  'uniqueWordRatio': 0,
+        ]                },
+        return random.choice(fallback_topics)            }
+
+
+        )
+    return summary
+
+
+def build_feedback(payload: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        transcript = payload.get('transcript', '')
+        snapshot_scores = [analyze_snapshot(item) for item in payload.get('snapshots', [])[:6]]
+    body    _summary = aggregate_snapshot_analysis(snapshot_scores)
+    body    _score = body_summary['score']
+    try:    
+            body_findings = body_summary['findings']
+        
+    tran        script_result = generate_ai_transcript_feedback(transcript, float(payload.get('duration', 2)), body_findings)
+    over        all = clamp((transcript_result['speechScore'] * 0.65) + (body_score * 0.35))
+    titl        e = payload.get('title') or 'GD Feedback'
+            return {
+                'title': title,
+               'bo_syfe__fe_aSco_:_dy(respnnse
+                'voiceGrammarScore': transcript_result['speechScore'],
+                'overallScore': overall,
+               tex 
+    exc'pt Ecception as e:
+        print(f"AI Mentor Error: {e}")
+        return f"I'm sorry, I encountered an error connecting to my AI brain. Please check your Gemini API key and try again. (Deoails: {e})"ntentAnalysis': transcript_result['contentAnalysis'],
+            rn cleaned
+    except Exception as e:
+        p'ipt(f"AI Topic Error: {e}")
+        fallback_topics = [
+            'Should artificiallintelligenae repcace human interview screening?',
+            'Is remote work more productive thsT offico work?',
+            'ShoulI social media be regulated more strictly?'mprove': transcript_result['placesToImprove'],
+        ]        'unwantedBehaviors': body_summary['unwantedBehaviors'],
+        return random.choice(fallback_topics)        'strengths': transcript_result['strengths'],
+
+
+        'bodyLanguageFindings': body_findings[:6],
+        'grammarMatches': transcript_result['grammar_matches'],
+        'metrics': transcript_result['metrics'],
+        'bodyLanguageConfidence': body_summary['confidence'],
+        'reviewItems': body_summary['reviewItems'],
+    try:
+            'generatedAt': datetime.utcnow().isoformat() + 'Z',
+            'modelsUsed': {
+                'speech': 'AssemblyAI API' if ASSEMBLYAI_API_KEY else 'Browser SpeechRecognition fallback',
+                'nlp': GEMINI_MODEL,
+    try:    
+                    'pose': ', '.join(body_summary['models']),
+                },
+    }        
+        
+        
+        
+def         get_gemini_model():
+            if ot _sEfe__fe_A_KE_r_na(respnnse
+                return None
+            try:
+               tex 
+    excrpt Eeception as e:
+        print(f"AI Mentor Error: {e}")
+        return f"I'm sorry, I encountered an error connecting to my AI brain. Please check your Gemini API key and try again. (Details: {e})"urn genai.GenerativeModel(GEMINI_MODEL)
+        excern cleaned
+    except Exception as e:
+        ppitt(f"AI Topic Error: {e}")
+        fallback_topics = [
+            'Should artificial intelligenEe repxace human interview screening?',
+            'Is remote work morc productive thep offict work?',
+            'Shouli social media be regulated more strictly?'on:
+        ]        return None
+        return random.choice(fallback_topics)
+
+
+
+def require_gemini_model():
+    model = get_gemini_model()
+    if model is None:
+        raise RuntimeError('Gemini AI is not configured. Add GEMINI_API_KEY to your .env file and restart the backend.')
+    try:
+        return model
+    
+    
+def gene    rate_topic_with_gemini() -> str:
+    try:    
+            model = require_gemini_model()
+            prompt = (
+                'Generate one fresh, concise, placement-style group discussion topic for college students. '
+                'The topic should feel realistic for technology, business, social, education, public policy, or workplace discussion. '
+                'Return only one topic sentence without numbering, bullets, quotes, or explanation.'
+            )
+            response = model.generate_content(prompt)
+            tex = _sgfe__fe_resp_e_te(response.strip()
+            cleaned = re.sub(r'^\s*[-*\d.)]+\s*', '', text).strip().strip('"')
+            if not cleaned:
+               tex 
+    excrpt Eaception as e:
+        print(f"AI Mentor Error: {e}")
+        return f"I'm sorry, I encountered an error connecting to my AI brain. Please check your Gemini API key and try again. (Deiails: {e})"se RuntimeError('Gemini returned an empty topic response.')
+        return cleaned
+    except Exception as e:
+        print(f"AI Topic Error: {e}")
+        fallback_topics = [
+            'Should artificial intelligence replace human interview screening?',
+            'Is remote work more productive than office work?',
+            'Should social media be regulated more strictly?'
+        ]
+        return random.choice(fallback_topics)
+
+
+def mentor_chat_reply(message: str) -> str:
+    user_message = (message or '').strip()
+    if not user_message:
+        return 'Ask me anything about group discussions, interviews, confidence, body language, or speaking practice.'
+
+    try:
+        model = require_gemini_model()
+        system_prompt = (
+            'You are Crack GD Mentor, an AI personal assistant for group discussion and interview preparation. '
+            'Coach the user like a smart mentor for college placements. '
+            'Help with introductions, grammar, fluency, confidence, body language, topic ideas, speaking structure, '
+            'mock GD support, and improvement suggestions. '
+            'Use simple English, practical guidance, and an encouraging tone. '
+            'Keep answers concise but useful. Use bullets only when they improve clarity. '
+            'If the user asks for examples, provide strong examples. '
+            'Do not say you are using a knowledge base or fallback.'
+        )
+        response = model.generate_content([system_prompt, user_message])
+        text = get_safe_response_text(response).strip()
+        if not text:
+            raise RuntimeError('Gemini returned an empty mentor response.')
+        return text
+    except Exception as e:
+        print(f"AI Mentor Error: {e}")
+        return f"I'm sorry, I encountered an error connecting to my AI brain. Please check your Gemini API key and try again. (Details: {e})"
+
+
+def create_export_workbook() -> Path:
+    workbook = Workbook()
+    sheets = {
+        'login_details': query_all('SELECT id, name, email, created_at FROM users ORDER BY created_at DESC'),
+        'room_sessions': query_all('SELECT room_id, topic, duration, host_name, status, created_at FROM rooms ORDER BY created_at DESC'),
+        'room_members': query_all('SELECT room_id, participant_name, is_host, camera_on, mic_on, joined_at FROM room_participants ORDER BY joined_at DESC'),
+        'performance_logs': query_all('SELECT email, topic_title, room_id, overall_score, speech_model, pose_model, created_at FROM performance_logs ORDER BY created_at DESC'),
+    }
+
+    header_fill = PatternFill('solid', fgColor='1F4E78')
+    header_font = Font(color='FFFFFF', bold=True)
+
+    first = True
+    for name, rows in sheets.items():
+        ws = workbook.active if first else workbook.create_sheet(title=name)
+        ws.title = name
+        first = False
+        headers = list(rows[0].keys()) if rows else ['info']
+        ws.append(headers)
+        for cell in ws[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='center')
+        if rows:
+            for row in rows:
+                ws.append(list(row.values()))
+        else:
+            ws.append(['No data available'])
+        for col in ws.columns:
+            max_len = max(len(str(cell.value or '')) for cell in col)
+            ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 2, 14), 32)
+    output = EXPORT_DIR / f'crack_gd_export_{datetime.now().strftime("%Y%m%d_%H%M%S")}.xlsx'
+    workbook.save(output)
+    return output
+
+
+@app.route('/api/health')
+def health_check():
+    return jsonify({'success': True, 'dbType': DB_TYPE, 'mysqlConfigured': bool(MYSQL_PASSWORD), 'jwtReady': jwt is not None})
+
+
+@app.route('/api/signup', methods=['POST'])
+def signup():
+    payload = request.get_json(force=True)
+    name = payload.get('name', '').strip()
+    email = payload.get('email', '').strip().lower()
+    password = payload.get('password', '').strip()
+    if not name or not email or not password:
+        return jsonify({'success': False, 'message': 'All fields are required'}), 400
+    if not is_valid_email(email):
+        return jsonify({'success': False, 'message': 'Please enter a valid email address'}), 400
+    if len(password) < 6:
+        return jsonify({'success': False, 'message': 'Password must be at least 6 characters'}), 400
+    existing = query_one('SELECT id FROM users WHERE email = %s', (email,))
+    if existing:
+        return jsonify({'success': False, 'message': 'Email already exists'}), 409
+    execute('INSERT INTO users (name, email, password) VALUES (%s, %s, %s)', (name, email, generate_password_hash(password)))
+    return jsonify({'success': True, 'message': 'Account created successfully'})
+
+
+@app.route('/api/login', methods=['POST'])
+def login():
+    payload = request.get_json(force=True)
+    email = payload.get('email', '').strip().lower()
+    password = payload.get('password', '').strip()
+    if not is_valid_email(email):
+        return jsonify({'success': False, 'message': 'Please enter a valid email address'}), 400
+    user = query_one('SELECT id, name, email, password FROM users WHERE email = %s', (email,))
+    if not user:
+        return jsonify({'success': False, 'message': 'Invalid credentials'}), 401
+    if not verify_password(user.get('password', ''), password):
+        return jsonify({'success': False, 'message': 'Invalid credentials'}), 401
+    if user.get('password') == password:
+        execute('UPDATE users SET password = %s WHERE id = %s', (generate_password_hash(password), user['id']))
+    token = create_jwt_token(user)
+    return jsonify({'success': True, 'message': 'Login successful', 'user': serialize_user(user), 'token': token})
+
+
+@app.route('/api/mentor-chat', methods=['POST'])
+def mentor_chat():
+    payload = request.get_json(force=True)
+    message = payload.get('message', '')
+    try:
+        return jsonify({'success': True, 'reply': mentor_chat_reply(message), 'provider': 'gemini'})
+    except RuntimeError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 503
+
+
+@app.route('/api/topics/random')
+def random_topic():
+    try:
+        topic = generate_topic_with_gemini()
+        return jsonify({'success': True, 'topic': topic, 'provider': 'gemini'})
+    except RuntimeError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 503
+
+
+@app.route('/api/rooms', methods=['GET'])
+def list_rooms():
+    rooms = query_all('SELECT room_id FROM rooms WHERE status IN (%s, %s) ORDER BY created_at DESC', ('waiting', 'live'))
+    serialized = [serialize_room(item['room_id']) for item in rooms]
+    return jsonify({'success': True, 'rooms': [item for item in serialized if item]})
+
+
+@app.route('/api/rooms', methods=['POST'])
+def create_room():
+    payload = request.get_json(force=True)
+    topic = payload.get('topic', '').strip()
+    host_name = payload.get('hostName', '').strip()
+    duration = int(payload.get('duration', 2))
+    if not topic or not host_name:
+        return jsonify({'success': False, 'message': 'Topic and host name are required'}), 400
+    room_id = generate_room_id()
+    while query_one('SELECT room_id FROM rooms WHERE room_id = %s', (room_id,)):
+        room_id = generate_room_id()
+    execute(
+        'INSERT INTO rooms (room_id, topic, duration, host_name, status) VALUES (%s, %s, %s, %s, %s)',
+        (room_id, topic, duration, host_name, 'waiting'),
+    )
+    execute(
+        'INSERT INTO room_participants (room_id, participant_name, is_host, camera_on, mic_on) VALUES (%s, %s, %s, %s, %s)',
+        (room_id, host_name, 1, 1, 1),
+    )
+    return jsonify({'success': True, 'room': serialize_room(room_id)})
+
+
+@app.route('/api/rooms/<room_id>', methods=['GET'])
+def get_room(room_id: str):
+    room = serialize_room(room_id)
+    if not room:
+        return jsonify({'success': False, 'message': 'Room not found'}), 404
+    return jsonify({'success': True, 'room': room})
+
+
+@app.route('/api/rooms/<room_id>/join', methods=['POST'])
+def join_existing_room(room_id: str):
+    payload = request.get_json(force=True)
+    participant_name = payload.get('participantName', '').strip()
+    if not participant_name:
+        return jsonify({'success': False, 'message': 'Participant name is required'}), 400
+    room = query_one('SELECT room_id, status FROM rooms WHERE room_id = %s', (room_id.upper(),))
+    if not room:
+        return jsonify({'success': False, 'message': 'Room not found'}), 404
+    existing = query_one(
+        'SELECT id FROM room_participants WHERE room_id = %s AND participant_name = %s',
+        (room_id.upper(), participant_name),
+    )
+    if not existing:
+        execute(
+            'INSERT INTO room_participants (room_id, participant_name, is_host, camera_on, mic_on) VALUES (%s, %s, %s, %s, %s)',
+            (room_id.upper(), participant_name, 0, 1, 1),
+        )
+    return jsonify({'success': True, 'room': serialize_room(room_id)})
+
+
+@app.route('/api/rooms/<room_id>/status', methods=['POST'])
+def update_room_status(room_id: str):
+    payload = request.get_json(force=True)
+    status = payload.get('status', 'waiting')
+    if status not in {'waiting', 'live', 'completed'}:
+        return jsonify({'success': False, 'message': 'Invalid status'}), 400
+    execute('UPDATE rooms SET status = %s WHERE room_id = %s', (status, room_id.upper()))
+    return jsonify({'success': True, 'room': serialize_room(room_id)})
+
+
+@app.route('/api/rooms/<room_id>/presence', methods=['POST'])
+def update_presence(room_id: str):
+    payload = request.get_json(force=True)
+    participant_name = payload.get('participantName', '').strip()
+    camera_on = 1 if payload.get('cameraOn', True) else 0
+    mic_on = 1 if payload.get('micOn', True) else 0
+    execute(
+        'UPDATE room_participants SET camera_on = %s, mic_on = %s WHERE room_id = %s AND participant_name = %s',
+        (camera_on, mic_on, room_id.upper(), participant_name),
+    )
+    return jsonify({'success': True, 'room': serialize_room(room_id)})
+
+
+@app.route('/api/rooms/<room_id>/transcript', methods=['POST'])
+def update_room_transcript(room_id: str):
+    payload = request.get_json(force=True)
+    participant_name = payload.get('participantName', '').strip()
+    transcript = payload.get('transcript', '').strip()
+    if not participant_name:
+        return jsonify({'success': False, 'message': 'Participant name is required'}), 400
+    execute(
+        'UPDATE room_participants SET latest_transcript = %s WHERE room_id = %s AND participant_name = %s',
+        (transcript, room_id.upper(), participant_name),
+    )
+    return jsonify({'success': True})
+
+
+@app.route('/api/rooms/<room_id>/feedback')
+def room_feedback(room_id: str):
+    room = serialize_room(room_id)
+    if not room:
+        return jsonify({'success': False, 'message': 'Room not found'}), 404
+    try:
+        participant_reports = summarize_room_participants(room_id)
+    except RuntimeError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 503
+    scored_reports = [item['speechScore'] for item in participant_reports if item['hasTranscript']]
+    average_score = clamp(sum(scored_reports) / max(len(scored_reports), 1)) if scored_reports else 0
+    return jsonify({
+        'success': True,
+        'roomId': room_id.upper(),
+        'topic': room['topic'],
+        'participantReports': participant_reports,
+        'averageSpeechScore': average_score,
+    })
+
+
+@app.route('/api/analyze', methods=['POST'])
+def analyze():
+    payload = request.get_json(force=True)
+    try:
+        feedback = build_feedback(payload)
+        return jsonify({'success': True, 'feedback': feedback})
+    except RuntimeError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 503
+
+
+@app.route('/api/save-session', methods=['POST'])
+def save_session():
+    payload = request.get_json(force=True)
+    email = (payload.get('email') or '').strip().lower()
+    user = query_one('SELECT id FROM users WHERE email = %s', (email,)) if email else None
+    user_id = user['id'] if user else None
+    feedback = payload.get('feedback') or {}
+    room_id = payload.get('roomId') or None
+    room_mode = payload.get('roomMode') or None
+    execute(
+        'INSERT INTO gd_sessions (user_id, topic_title, transcript, overall_score, feedback_json, room_id) VALUES (%s, %s, %s, %s, %s, %s)',
+        (
+            user_id,
+            payload.get('title', 'Untitled Session'),
+            payload.get('transcript', ''),
+            int(payload.get('overallScore', 0)),
+            json.dumps({**feedback, 'roomMode': room_mode}),
+            room_id,
+        ),
+    )
+    execute(
+        'INSERT INTO performance_logs (email, topic_title, room_id, overall_score, speech_model, pose_model, raw_feedback_json) VALUES (%s, %s, %s, %s, %s, %s, %s)',
+        (
+            email,
+            payload.get('title', 'Untitled Session'),
+            room_id,
+            int(payload.get('overallScore', 0)),
+            (feedback.get('modelsUsed') or {}).get('speech', ''),
+            (feedback.get('modelsUsed') or {}).get('pose', ''),
+            json.dumps({**feedback, 'roomMode': room_mode}),
+        ),
+    )
+    return jsonify({'success': True, 'message': 'Session saved successfully'})
+
+
+@app.route('/api/export/excel')
+def export_excel():
+    path = create_export_workbook()
+    return send_file(path, as_attachment=True)
+
+
+@app.route('/api/models/info')
+def model_info():
+    return jsonify({
+        'success': True,
+        'models': [
+            {'name': 'JWT Auth', 'version': 'PyJWT', 'usedFor': 'secure login session token', 'status': 'ready' if jwt is not None else 'install PyJWT'},
+            {'name': 'Gemini', 'version': GEMINI_MODEL, 'usedFor': 'AI mentor chatbot and topic generation', 'status': 'configured' if GEMINI_API_KEY else 'needs API key'},
+            {'name': 'AssemblyAI Speech-to-Text', 'version': 'API v2', 'usedFor': 'speech transcription', 'status': 'configured' if ASSEMBLYAI_API_KEY else 'needs API key'},
+            {'name': 'Browser SpeechRecognition', 'version': 'Web Speech API', 'usedFor': 'local browser speech transcript fallback', 'status': 'ready'},
+            {'name': 'Gemini Feedback Evaluator', 'version': GEMINI_MODEL, 'usedFor': 'grammar, improvement suggestions, and room feedback generation', 'status': 'configured' if GEMINI_API_KEY else 'needs API key'},
+            {'name': 'YOLOv8 Pose', 'version': 'ultralytics 8.3+', 'usedFor': 'pose estimation from snapshots', 'status': 'ready' if YOLO_MODEL else 'optional'},
+            {'name': 'MediaPipe Pose', 'version': 'mediapipe 0.10+', 'usedFor': 'pose fallback', 'status': 'ready' if POSE else 'optional'},
+            {'name': 'WebRTC', 'version': 'browser RTCPeerConnection', 'usedFor': 'multi-user audio/video', 'status': 'ready'},
+        ]
+    })
+
+
+@socketio.on('connect')
+def socket_connect():
+    emit('connected', {'socketId': request.sid})
+
+
+@socketio.on('join_room')
+def socket_join_room(data: Dict[str, Any]):
+    room_id = (data.get('roomId') or '').upper()
+    participant_name = (data.get('participantName') or 'Guest').strip()
+    is_host = bool(data.get('isHost', False))
+    camera_on = bool(data.get('cameraOn', True))
+    mic_on = bool(data.get('micOn', True))
+    if not room_id:
+        emit('error_message', {'message': 'Room ID is required'})
+        return
+
+    join_room(room_id)
+    SOCKET_TO_ROOM[request.sid] = room_id
+    ROOM_CONNECTIONS[room_id][request.sid] = {
+        'socketId': request.sid,
+        'name': participant_name,
+        'isHost': is_host,
+        'cameraOn': camera_on,
+        'micOn': mic_on,
+    }
+
+    execute(
+        'UPDATE room_participants SET socket_id = %s, camera_on = %s, mic_on = %s WHERE room_id = %s AND participant_name = %s',
+        (request.sid, 1 if camera_on else 0, 1 if mic_on else 0, room_id, participant_name),
+    )
+
+    participants = list(ROOM_CONNECTIONS[room_id].values())
+    emit('existing_participants', {'participants': [p for p in participants if p['socketId'] != request.sid]})
+    emit('participant_joined', {'participant': ROOM_CONNECTIONS[room_id][request.sid]}, to=room_id, include_self=False)
+    emit('participant_list', {'participants': participants}, to=room_id)
+
+
+@socketio.on('webrtc_offer')
+def relay_offer(data: Dict[str, Any]):
+    emit('webrtc_offer', data, to=data.get('target'))
+
+
+@socketio.on('webrtc_answer')
+def relay_answer(data: Dict[str, Any]):
+    emit('webrtc_answer', data, to=data.get('target'))
+
+
+@socketio.on('webrtc_ice_candidate')
+def relay_ice(data: Dict[str, Any]):
+    emit('webrtc_ice_candidate', data, to=data.get('target'))
+
+
+@socketio.on('reaction')
+def relay_reaction(data: Dict[str, Any]):
+    room_id = (data.get('roomId') or '').upper()
+    emit('reaction', data, to=room_id)
+
+
+@socketio.on('presence_update')
+def relay_presence(data: Dict[str, Any]):
+    room_id = (data.get('roomId') or '').upper()
+    participant = ROOM_CONNECTIONS.get(room_id, {}).get(request.sid)
+    if participant:
+        participant['cameraOn'] = bool(data.get('cameraOn', participant['cameraOn']))
+        participant['micOn'] = bool(data.get('micOn', participant['micOn']))
+        execute(
+            'UPDATE room_participants SET camera_on = %s, mic_on = %s WHERE room_id = %s AND participant_name = %s',
+            (1 if participant['cameraOn'] else 0, 1 if participant['micOn'] else 0, room_id, participant['name']),
+        )
+        emit('participant_list', {'participants': list(ROOM_CONNECTIONS[room_id].values())}, to=room_id)
+
+
+@socketio.on('leave_room')
+def handle_leave(data: Dict[str, Any]):
+    room_id = (data.get('roomId') or SOCKET_TO_ROOM.get(request.sid, '')).upper()
+    if room_id:
+        leave_room(room_id)
+        participant = ROOM_CONNECTIONS.get(room_id, {}).pop(request.sid, None)
+        SOCKET_TO_ROOM.pop(request.sid, None)
+        if participant:
+            execute('UPDATE room_participants SET socket_id = NULL WHERE room_id = %s AND participant_name = %s', (room_id, participant['name']))
+            emit('participant_left', {'socketId': request.sid, 'name': participant['name']}, to=room_id)
+            emit('participant_list', {'participants': list(ROOM_CONNECTIONS[room_id].values())}, to=room_id)
+
+
+@socketio.on('disconnect')
+def socket_disconnect():
+    room_id = SOCKET_TO_ROOM.get(request.sid)
+    if not room_id:
+        return
+    participant = ROOM_CONNECTIONS.get(room_id, {}).pop(request.sid, None)
+    SOCKET_TO_ROOM.pop(request.sid, None)
+    if participant:
+        execute('UPDATE room_participants SET socket_id = NULL WHERE room_id = %s AND participant_name = %s', (room_id, participant['name']))
+        emit('participant_left', {'socketId': request.sid, 'name': participant['name']}, to=room_id)
+        emit('participant_list', {'participants': list(ROOM_CONNECTIONS[room_id].values())}, to=room_id)
+
+
+if __name__ == '__main__':
+    init_db()
+    socketio.run(app, host='0.0.0.0', port=int(os.getenv('PORT', '5000')), debug=True)

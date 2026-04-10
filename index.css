@@ -1,0 +1,102 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --meeting-bg: #0b0c10;
+  --meeting-surface: #1e1f26;
+  --meeting-control-bg: #2d2e37;
+  --meeting-accent: #5b5fc7; /* MS Teams Purple */
+  --meeting-danger: #c4314b;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--meeting-bg);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
+  color: white;
+}
+
+.meeting-glass {
+  background: rgba(45, 46, 55, 0.75);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.meeting-btn {
+  @apply flex flex-col items-center justify-center gap-1 p-2 rounded-lg transition-all duration-200 cursor-pointer text-[10px] font-medium tracking-wide min-w-[64px];
+}
+
+.meeting-control-btn {
+  @apply w-12 h-12 flex items-center justify-center rounded-lg bg-meeting-control-bg hover:bg-opacity-80 transition-all;
+}
+
+.meeting-control-btn.active {
+  @apply bg-white text-black;
+}
+
+.meeting-control-btn.danger {
+  @apply bg-meeting-danger hover:bg-opacity-90;
+}
+
+.meeting-grid-container {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+  height: 100%;
+  padding: 12px;
+  align-content: center;
+  justify-items: center;
+}
+
+.video-tile {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 200px;
+  border-radius: 8px;
+  overflow: hidden;
+  background-color: var(--meeting-surface);
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.video-tile.active-speaker {
+  box-shadow: 0 0 0 3px var(--meeting-accent);
+}
+
+.participant-name-tag {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  background: rgba(0, 0, 0, 0.6);
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  max-width: calc(100% - 16px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prose h1, .prose h2, .prose h3 { @apply font-bold mt-4 mb-2; }
+.prose p { @apply mb-3; }
+.prose ul { @apply list-disc pl-5 mb-3; }
+.prose ol { @apply list-decimal pl-5 mb-3; }
+.prose strong { @apply font-bold; }
+.prose em { @apply italic; }
+
+.gradient-text {
+  @apply bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent;
+}
+
+.animate-in {
+  animation: scaleUp 0.3s ease-out forwards;
+}
+
+@keyframes scaleUp {
+  from { transform: scale(0.95); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}

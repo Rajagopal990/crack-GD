@@ -1,0 +1,8 @@
+{
+  "name": "Crack GD - AI Group Discussion Platform",
+  "description": "An AI-powered group discussion practice platform featuring real-time speech-to-text, video recording analysis, and intelligent feedback on body language, grammar, and unwanted behaviors.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
